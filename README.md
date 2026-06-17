@@ -10,6 +10,18 @@ The workflow uses a cheap-to-expensive funnel:
 4. send top picks to Telegram;
 5. support interactive Telegram buttons for 👍 / 👎 feedback and deeper paper summaries.
 
+## Important: workflows are templates by default
+
+This public repository is distributed as a template/example repo. It should not run anything automatically immediately after cloning or forking, because the workflow files live under `deploy/` as examples.
+
+To activate GitHub Actions, copy one of the workflow templates into:
+
+```text
+.github/workflows/arxiv-daily.yml
+```
+
+Do not enable both deployment modes at the same time for the same Telegram bot token, or Telegram long polling will return `409 Conflict`.
+
 ## Deployment options
 
 There are two supported deployment modes.
@@ -20,7 +32,7 @@ This is the easiest option and is probably what most users should try first.
 
 ```text
 GitHub Actions:
-  scheduled daily push
+  scheduled daily digest push
   temporary Telegram listener renewed every few hours
 ```
 
@@ -28,10 +40,14 @@ Use this if you do not have a VPS/server and are okay with GitHub Actions keepin
 
 Caveat: GitHub-hosted runners are not true always-on servers. A listener job can be killed by the job timeout, cancelled by a newer listener run, or briefly unavailable between renewals. It can also consume GitHub Actions minutes.
 
-To use this mode, copy the template:
+To enable GitHub-only mode:
 
 ```bash
+mkdir -p .github/workflows
 cp deploy/arxiv-daily-github-only.yml.example .github/workflows/arxiv-daily.yml
+git add .github/workflows/arxiv-daily.yml
+git commit -m "Enable GitHub-only arXiv workflow"
+git push
 ```
 
 Then add repository secrets under:
@@ -54,14 +70,14 @@ Recommended:
 ARXIV_PROFILE
 ```
 
-Manual testing:
+Manual testing after enabling the workflow:
 
 ```text
 Actions → arxiv-daily → Run workflow → mode: push
 Actions → arxiv-daily → Run workflow → mode: listen
 ```
 
-Do not run another `listen` process elsewhere with the same Telegram bot token while the GitHub listener is active. Telegram long polling will return `409 Conflict` if two listeners call `getUpdates` at the same time.
+Only run one listener for a bot token. If the GitHub-only listener is active, do not also run `python -u arxiv_telegram.py listen` on a VPS/local machine.
 
 ### Option B: GitHub push + VPS listener
 
@@ -69,7 +85,7 @@ This is the more reliable option for always-on interactive buttons.
 
 ```text
 GitHub Actions:
-  scheduled daily push only
+  scheduled daily digest push only
   python -u arxiv_telegram.py
 
 VPS / always-on host:
@@ -77,9 +93,28 @@ VPS / always-on host:
   python -u arxiv_telegram.py listen
 ```
 
-This repository's active `.github/workflows/arxiv-daily.yml` is configured for this mode by default: GitHub sends the daily digest, while a VPS/systemd service handles `↪ deeper`, 👍, and 👎.
+Use this if you have a VPS, cloud VM, local always-on machine, or HPC/dev node that can keep the Telegram listener running continuously.
 
-Do not run more than one `listen` process for the same Telegram bot token.
+To enable the GitHub push part:
+
+```bash
+mkdir -p .github/workflows
+cp deploy/arxiv-daily-vps.yml.example .github/workflows/arxiv-daily.yml
+git add .github/workflows/arxiv-daily.yml
+git commit -m "Enable VPS-listener arXiv workflow"
+git push
+```
+
+Then configure the same GitHub repository secrets:
+
+```text
+DEEPSEEK_API_KEY
+TG_TOKEN
+TG_CHAT_ID
+ARXIV_PROFILE   # optional but recommended
+```
+
+The VPS/systemd service handles `↪ deeper`, 👍, and 👎. Do not also enable the GitHub-only listener template for the same bot.
 
 ## Repository files
 
@@ -88,8 +123,15 @@ arxiv_daily.py       core fetch / prefilter / triage / summarize logic
 arxiv_telegram.py    Telegram push mode and listener mode
 requirements.txt     Python dependencies
 .env.example         safe environment-variable template
-.github/workflows/   scheduled GitHub Actions digest push
-deploy/              systemd service and GitHub-only workflow templates
+deploy/              workflow and systemd deployment templates
+```
+
+Typical `deploy/` contents:
+
+```text
+deploy/arxiv-daily-github-only.yml.example       GitHub-only push + listener workflow
+deploy/arxiv-daily-vps.yml.example               GitHub push-only workflow for VPS listener setup
+deploy/arxiv-telegram-listener.service.example   systemd service template for the VPS listener
 ```
 
 ## Required environment variables
@@ -110,7 +152,7 @@ For a public repository, keep the detailed profile in GitHub Secrets and in the 
 
 ## GitHub Actions setup
 
-For the default VPS-listener setup, add these repository secrets under:
+After copying one workflow template into `.github/workflows/arxiv-daily.yml`, add repository secrets under:
 
 ```text
 Settings → Secrets and variables → Actions → Repository secrets
@@ -130,9 +172,11 @@ Recommended:
 ARXIV_PROFILE
 ```
 
-The included active workflow runs the daily push on weekdays at 11:00 UTC and can also be run manually.
+The workflow will not run until it exists under `.github/workflows/` and GitHub Actions is enabled for the repository.
 
 ## VPS listener setup
+
+Use this section only for Option B.
 
 Clone the repo on your VPS:
 
@@ -193,7 +237,7 @@ sudo systemctl restart arxiv-telegram-listener
 ## Public-repo safety notes
 
 - Do not commit `.env`, SQLite databases, logs, or API tokens.
-- Keep GitHub Actions permissions minimal; the workflow uses `contents: read`.
+- Keep GitHub Actions permissions minimal; the workflow templates use `contents: read`.
 - Avoid `pull_request_target` unless you fully understand its security implications.
 - Do not register an always-on VPS as a self-hosted runner for an untrusted public repository.
 - If a real token was ever committed, rotate it before making the repository public.
