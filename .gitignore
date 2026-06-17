@@ -1,0 +1,23 @@
+# Secrets / local config
+.env
+*.env
+.env.*
+!.env.example
+
+# Local databases / logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/

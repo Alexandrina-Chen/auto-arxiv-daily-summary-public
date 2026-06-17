@@ -1,0 +1,32 @@
+name: arxiv-daily
+
+on:
+  schedule:
+    # Daily digest: weekdays, after the overnight ET arXiv feed regeneration.
+    - cron: "0 11 * * 1-5"      # 11:00 UTC ≈ 06:00–07:00 ET
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  digest:
+    name: Send daily digest
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -U -r requirements.txt
+
+      - name: Send Telegram digest
+        run: python -u arxiv_telegram.py
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          ARXIV_PROFILE: ${{ secrets.ARXIV_PROFILE }}

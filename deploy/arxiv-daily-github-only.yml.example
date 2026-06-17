@@ -1,0 +1,89 @@
+# GitHub-only deployment template.
+#
+# Use this if you do NOT have a VPS/server and want GitHub Actions to handle both:
+#   1. daily digest push
+#   2. temporary Telegram listener renewal for inline buttons
+#
+# To enable it, copy this file to:
+#   .github/workflows/arxiv-daily.yml
+#
+# Caveat: GitHub-hosted runners are not true always-on servers. The listener job is
+# renewed every 5 hours and each run is capped below GitHub's 6-hour job limit.
+# This is convenient, but can consume Actions minutes and may have brief downtime
+# between listener renewals.
+
+name: arxiv-daily
+
+on:
+  schedule:
+    # Daily digest: weekdays, after the overnight ET arXiv feed regeneration.
+    - cron: "0 11 * * 1-5"      # 11:00 UTC ≈ 06:00–07:00 ET
+
+    # Listener renewal: keeps Telegram getUpdates polling mostly alive for buttons.
+    - cron: "17 */5 * * *"      # every 5 hours, offset from :00
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "push = send digest once; listen = run Telegram button listener"
+        required: true
+        type: choice
+        default: push
+        options:
+          - push
+          - listen
+
+permissions:
+  contents: read
+
+jobs:
+  digest:
+    name: Send daily digest
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'push') || (github.event_name == 'schedule' && github.event.schedule == '0 11 * * 1-5') }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -U -r requirements.txt
+
+      - name: Send Telegram digest
+        run: python -u arxiv_telegram.py
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          ARXIV_PROFILE: ${{ secrets.ARXIV_PROFILE }}
+
+  listener:
+    name: Telegram button listener
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'listen') || (github.event_name == 'schedule' && github.event.schedule == '17 */5 * * *') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    # Starting a new listener cancels the previous one, so you do not get two bots
+    # polling getUpdates at the same time.
+    concurrency:
+      group: arxiv-telegram-listener
+      cancel-in-progress: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -U -r requirements.txt
+
+      - name: Listen for Telegram callbacks
+        run: python -u arxiv_telegram.py listen
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          ARXIV_PROFILE: ${{ secrets.ARXIV_PROFILE }}

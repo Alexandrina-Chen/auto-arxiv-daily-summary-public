@@ -1,0 +1,15 @@
+[Unit]
+Description=arXiv Telegram listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/auto-arxiv-daily-summary
+ExecStart=/root/auto-arxiv-daily-summary/.venv/bin/python -u arxiv_telegram.py listen
+EnvironmentFile=/etc/arxiv-telegram.env
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
