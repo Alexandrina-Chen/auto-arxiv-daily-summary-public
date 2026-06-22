@@ -20,6 +20,10 @@ import os
 import re
 import sqlite3
 import smtplib
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from email.mime.text import MIMEText
 
 import feedparser
@@ -40,6 +44,9 @@ N_DETAIL = int(os.environ.get("ARXIV_N_DETAIL", "5"))
 N_BRIEF = int(os.environ.get("ARXIV_N_BRIEF", "10"))
 LLM_JSON_RETRIES = int(os.environ.get("ARXIV_LLM_JSON_RETRIES", "3"))
 TRIAGE_BATCH_SIZE = int(os.environ.get("ARXIV_TRIAGE_BATCH_SIZE", "20"))
+API_FALLBACK_ENABLED = os.environ.get("ARXIV_API_FALLBACK", "1") != "0"
+API_FALLBACK_MAX_RESULTS = int(os.environ.get("ARXIV_API_FALLBACK_MAX_RESULTS", "120"))
+API_FALLBACK_LOOKBACK_DAYS = int(os.environ.get("ARXIV_API_FALLBACK_LOOKBACK_DAYS", "4"))
 
 
 def _client():
@@ -81,13 +88,7 @@ def _strip_json_fences(txt):
 def _chat_json(client, prompt, *, label, max_tokens):
     """DeepSeek JSON-mode wrapper with non-thinking mode and retries."""
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "Return only a valid JSON object. Do not use markdown fences, prose, "
-                "or comments. The entire response must be parseable by Python json.loads()."
-            ),
-        },
+        {"role": "system", "content": "Return only a valid JSON object. Do not use markdown fences, prose, or comments. The entire response must be parseable by Python json.loads()."},
         {"role": "user", "content": prompt},
     ]
     last_error = None
@@ -98,23 +99,14 @@ def _chat_json(client, prompt, *, label, max_tokens):
             temperature=0,
             max_tokens=max_tokens,
             response_format={"type": "json_object"},
-            # Structured JSON extraction is more reliable without DeepSeek thinking mode.
             extra_body={"thinking": {"type": "disabled"}},
         )
         choice = resp.choices[0]
         txt = (choice.message.content or "").strip()
-        print(
-            f"[llm] {label} attempt {attempt}: "
-            f"finish_reason={choice.finish_reason}, content_chars={len(txt)}"
-        )
-
+        print(f"[llm] {label} attempt {attempt}: finish_reason={choice.finish_reason}, content_chars={len(txt)}")
         if not txt:
-            last_error = (
-                f"empty content; finish_reason={choice.finish_reason}; "
-                f"usage={getattr(resp, 'usage', None)}"
-            )
+            last_error = f"empty content; finish_reason={choice.finish_reason}; usage={getattr(resp, 'usage', None)}"
             continue
-
         candidate = _strip_json_fences(txt)
         try:
             return json.loads(candidate)
@@ -127,10 +119,7 @@ def _chat_json(client, prompt, *, label, max_tokens):
                     pass
             snippet = candidate[:600].replace("\n", " ")
             last_error = f"JSONDecodeError: {exc}; first_chars={snippet!r}"
-
-    raise RuntimeError(
-        f"{label}: failed to get valid JSON after {LLM_JSON_RETRIES} attempts: {last_error}"
-    )
+    raise RuntimeError(f"{label}: failed to get valid JSON after {LLM_JSON_RETRIES} attempts: {last_error}")
 
 
 def _num(x, lo, hi, default=0):
@@ -141,21 +130,15 @@ def _num(x, lo, hi, default=0):
     return max(lo, min(hi, v))
 
 
-# ------------------------------------------------------------------ prefilter profile terms
 KEYWORDS = [
-    # proton / EVB / reactions
     r"proton", r"grotthuss", r"MS-?EVB", r"\bEVB\b", r"reactive force field",
     r"reaction mechanism", r"enzyme", r"catalysis", r"catalyst",
-    # electrochemistry / interfaces / electrolytes
     r"constant.?potential", r"electrochem", r"electrode", r"electrolyte",
     r"ionic liquid", r"\bbattery\b", r"interfac", r"solvation", r"\bsolvent",
-    # MLIPs / force fields
     r"machine.?learn\w*\s+(potential|force ?field)", r"\bMLIP\b", r"\bMLFF\b",
     r"interatomic potential", r"neural network potential", r"\bNNP\b",
     r"polarizable force field", r"force field", r"knowledge distillation",
-    # QM/MM
     r"QM[/-]?MM", r"link.?atom", r"(electrostatic|quantum|polarizable) embedding",
-    # MD / sampling / free energy
     r"molecular dynamics", r"\bAIMD\b", r"ab.initio molecular dynamics",
     r"metadynamics", r"umbrella sampling", r"free energy", r"enhanced sampling",
     r"replica exchange", r"thermodynamic integration",
@@ -174,7 +157,6 @@ CHEM_ANCHOR = re.compile("|".join([
     r"\bsolvent", r"polymer", r"reaction", r"\bDFT\b", r"potential energy surface",
 ]), re.I)
 
-# ------------------------------------------------------------------ db
 
 def db():
     c = sqlite3.connect(DB)
@@ -195,25 +177,88 @@ def unseen(c, papers):
 
 def mark_seen(c, papers):
     now = dt.datetime.utcnow().isoformat()
-    c.executemany(
-        "INSERT OR IGNORE INTO seen VALUES(?,?)",
-        [(p["id"], now) for p in papers],
-    )
+    c.executemany("INSERT OR IGNORE INTO seen VALUES(?,?)", [(p["id"], now) for p in papers])
     c.commit()
 
 
-# ------------------------------------------------------------------ 1. fetch
 ARXIV_ID = re.compile(r"(\d{4}\.\d{4,5})")
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "opensearch": "http://a9.com/-/spec/opensearch/1.1/"}
+
+
+def _parse_arxiv_dt(value):
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        return dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _paper_from_api_entry(entry):
+    eid = (entry.findtext("atom:id", default="", namespaces=ATOM_NS) or "").strip()
+    m = ARXIV_ID.search(eid)
+    if not m:
+        return None
+    aid = m.group(1)
+    title = re.sub(r"\s+", " ", entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
+    abstract = re.sub(r"\s+", " ", entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").strip()
+    authors = []
+    for a in entry.findall("atom:author", ATOM_NS):
+        name = re.sub(r"\s+", " ", a.findtext("atom:name", default="", namespaces=ATOM_NS) or "").strip()
+        if name:
+            authors.append(name)
+    published = (entry.findtext("atom:published", default="", namespaces=ATOM_NS) or "").strip()
+    updated = (entry.findtext("atom:updated", default="", namespaces=ATOM_NS) or "").strip()
+    return {"id": aid, "title": title, "abstract": abstract, "authors": ", ".join(authors), "url": f"https://arxiv.org/abs/{aid}", "published": published, "updated": updated}
+
+
+def fetch_api_fallback():
+    """Fallback to the official arXiv API when RSS returns valid but empty feeds."""
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=API_FALLBACK_LOOKBACK_DAYS)
+    papers, seen_ids = [], set()
+    for cat in CATEGORIES:
+        params = {"search_query": f"cat:{cat}", "start": 0, "max_results": API_FALLBACK_MAX_RESULTS, "sortBy": "submittedDate", "sortOrder": "descending"}
+        url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
+        print(f"[fetch:fallback] {cat}: querying arXiv API")
+        req = urllib.request.Request(url, headers={"User-Agent": "auto-arxiv-daily-summary/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                root = ET.fromstring(r.read())
+        except Exception as exc:
+            print(f"[fetch:fallback] {cat}: API request failed: {exc}")
+            continue
+        entries = root.findall("atom:entry", ATOM_NS)
+        kept = 0
+        for entry in entries:
+            p = _paper_from_api_entry(entry)
+            if not p or p["id"] in seen_ids:
+                continue
+            published_dt = _parse_arxiv_dt(p.get("published", ""))
+            if published_dt and published_dt < cutoff:
+                continue
+            seen_ids.add(p["id"])
+            papers.append(p)
+            kept += 1
+        print(f"[fetch:fallback] {cat}: entries={len(entries)} kept_recent={kept}")
+        time.sleep(3)
+    print(f"[fetch:fallback] total kept: {len(papers)}")
+    return papers
 
 
 def fetch():
     keep_types = {"new"} | ({"cross"} if KEEP_CROSS else set())
     papers, seen_ids = [], set()
+    rss_entries_total = 0
     for cat in CATEGORIES:
         feed = feedparser.parse(f"https://rss.arxiv.org/rss/{cat}")
-        print(f"[fetch] {cat}: {len(feed.entries)} entries (bozo={feed.bozo})")
+        entries = list(feed.entries)
+        rss_entries_total += len(entries)
+        print(f"[fetch] {cat}: {len(entries)} entries (bozo={feed.bozo})")
         kept = 0
-        for e in feed.entries:
+        for e in entries:
             summary = e.get("summary", "")
             atype = (getattr(e, "arxiv_announce_type", "") or "").lower()
             if not atype:
@@ -221,31 +266,21 @@ def fetch():
                 atype = m.group(1).lower() if m else ""
             if atype and atype not in keep_types:
                 continue
-
             m = ARXIV_ID.search(e.get("id", "") + " " + e.get("link", ""))
             aid = m.group(1) if m else e.get("id", "")
             if aid in seen_ids:
                 continue
             seen_ids.add(aid)
-
-            abstract = (
-                summary.split("Abstract:", 1)[-1].strip()
-                if "Abstract:" in summary else summary.strip()
-            )
-            papers.append({
-                "id": aid,
-                "title": e.get("title", "").strip(),
-                "abstract": abstract,
-                "authors": getattr(e, "author", ""),
-                "url": f"https://arxiv.org/abs/{aid}",
-            })
+            abstract = summary.split("Abstract:", 1)[-1].strip() if "Abstract:" in summary else summary.strip()
+            papers.append({"id": aid, "title": e.get("title", "").strip(), "abstract": abstract, "authors": getattr(e, "author", ""), "url": f"https://arxiv.org/abs/{aid}"})
             kept += 1
         print(f"[fetch] {cat}: kept {kept}")
     print(f"[fetch] total kept: {len(papers)}")
+    if not papers and rss_entries_total == 0 and API_FALLBACK_ENABLED:
+        print("[fetch] RSS feeds returned zero entries across all categories; trying arXiv API fallback")
+        return fetch_api_fallback()
     return papers
 
-
-# ------------------------------------------------------------------ 2. prefilter
 
 def prefilter(papers):
     out = []
@@ -256,8 +291,6 @@ def prefilter(papers):
     return out
 
 
-# ------------------------------------------------------------------ 3. triage
-
 def triage(client, papers):
     for p in papers:
         p["relevance"] = 0
@@ -265,13 +298,9 @@ def triage(client, papers):
         p["actionable"] = 0
         p["reason"] = ""
         p["composite"] = 0.0
-
     for start in range(0, len(papers), TRIAGE_BATCH_SIZE):
         batch = papers[start:start + TRIAGE_BATCH_SIZE]
-        items = [
-            {"i": start + j, "title": p["title"], "abstract": p["abstract"][:1200]}
-            for j, p in enumerate(batch)
-        ]
+        items = [{"i": start + j, "title": p["title"], "abstract": p["abstract"][:1200]} for j, p in enumerate(batch)]
         prompt = f"""You score new arXiv papers for one researcher.
 
 RESEARCHER PROFILE:
@@ -289,16 +318,10 @@ The JSON array must contain one object per input paper. No prose. No markdown fe
 
 PAPERS:
 {json.dumps(items, ensure_ascii=False)}"""
-        data = _chat_json(
-            client,
-            prompt,
-            label=f"triage[{start}:{start + len(batch)}]",
-            max_tokens=6000,
-        )
+        data = _chat_json(client, prompt, label=f"triage[{start}:{start + len(batch)}]", max_tokens=6000)
         scores = data.get("papers", [])
         if not isinstance(scores, list):
             raise RuntimeError(f"triage[{start}:{start + len(batch)}]: JSON has no list field 'papers'")
-
         for s in scores:
             if not isinstance(s, dict):
                 continue
@@ -311,21 +334,13 @@ PAPERS:
             p["actionable"] = _num(s.get("actionable"), 0, 5)
             p["reason"] = str(s.get("reason", ""))[:240]
             p["composite"] = 1.0*p["relevance"] + 0.5*p["novelty"] + 0.7*p["actionable"]
-
     return sorted(papers, key=lambda p: p["composite"], reverse=True)
 
-
-# ------------------------------------------------------------------ 4. summarize
 
 def summarize(client, papers, detailed):
     if not papers:
         return papers
-    style = (
-        "3-4 sentence summary of the method and key result, then a 1-2 sentence "
-        "COMMENT on why it matters to the profile / how it could be used."
-        if detailed else
-        "1 sentence summary + a half-sentence comment on relevance."
-    )
+    style = "3-4 sentence summary of the method and key result, then a 1-2 sentence COMMENT on why it matters to the profile / how it could be used." if detailed else "1 sentence summary + a half-sentence comment on relevance."
     prompt = f"""For each paper write: {style}
 Return ONLY valid JSON in exactly this shape:
   {{"papers": [{{"id": "arxiv_id", "text": "summary text"}}]}}
@@ -336,12 +351,7 @@ PROFILE:
 
 PAPERS:
 {json.dumps([{'id': p['id'], 'title': p['title'], 'abstract': p['abstract'][:2000]} for p in papers], ensure_ascii=False)}"""
-    data = _chat_json(
-        client,
-        prompt,
-        label="summarize-detail" if detailed else "summarize-brief",
-        max_tokens=8000,
-    )
+    data = _chat_json(client, prompt, label="summarize-detail" if detailed else "summarize-brief", max_tokens=8000)
     rows = data.get("papers", [])
     if not isinstance(rows, list):
         raise RuntimeError("summarize: JSON has no list field 'papers'")
@@ -351,19 +361,10 @@ PAPERS:
     return papers
 
 
-# ------------------------------------------------------------------ 5. optional email delivery for direct arxiv_daily.py usage
-
 def render(detail, brief):
     L = [f"# arXiv digest — {dt.date.today():%Y-%m-%d}", "", "## Top picks", ""]
     for p in detail:
-        L += [
-            f"### {p['title']}",
-            f"{p['authors']}  ·  {p['url']}  ·  "
-            f"rel {p['relevance']}/10 nov {p['novelty']}/5 act {p['actionable']}/5",
-            "",
-            p["writeup"],
-            "",
-        ]
+        L += [f"### {p['title']}", f"{p['authors']}  ·  {p['url']}  ·  rel {p['relevance']}/10 nov {p['novelty']}/5 act {p['actionable']}/5", "", p["writeup"], ""]
     L += ["## Also worth a look", ""]
     for p in brief:
         L += [f"- **{p['title']}** ({p['url']}) — {p['writeup']}"]
@@ -384,18 +385,9 @@ def log(c, ranked):
     day = dt.date.today().isoformat()
     for rank, p in enumerate(ranked[:N_DETAIL + N_BRIEF]):
         tier = "detail" if rank < N_DETAIL else "brief"
-        c.execute(
-            "INSERT INTO recs(id,day,relevance,novelty,actionable,composite,reason,tier) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (
-                p["id"], day, p["relevance"], p["novelty"], p["actionable"],
-                p["composite"], p["reason"], tier,
-            ),
-        )
+        c.execute("INSERT INTO recs(id,day,relevance,novelty,actionable,composite,reason,tier) VALUES(?,?,?,?,?,?,?,?)", (p["id"], day, p["relevance"], p["novelty"], p["actionable"], p["composite"], p["reason"], tier))
     c.commit()
 
-
-# ------------------------------------------------------------------ main
 
 def main():
     c = db()
